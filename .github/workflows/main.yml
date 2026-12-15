@@ -1,0 +1,39 @@
+name: Build SCM-WIND Firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM GCC Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi make git
+
+      - name: Fetch STM32F10x Standard Peripheral Library
+        run: |
+          git clone --depth 1 https://github.com/STMicroelectronics/STM32F10x_StdPeriph_Lib.git /tmp/spl
+          mkdir -p Libraries/CMSIS/CM3
+          cp -r /tmp/spl/Libraries/CMSIS/CM3/CoreSupport Libraries/CMSIS/CM3/
+          cp -r /tmp/spl/Libraries/CMSIS/CM3/DeviceSupport Libraries/CMSIS/CM3/
+          cp -r /tmp/spl/Libraries/STM32F10x_StdPeriph_Driver Libraries/
+          sed -i 's/"=r" (result)/"=&r" (result)/g' Libraries/CMSIS/CM3/CoreSupport/core_cm3.c
+
+      - name: Compile Firmware (.hex / .bin)
+        run: |
+          make -j4
+
+      - name: Upload Firmware Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SCM-WIND_Ver7.055_Firmware
+          path: |
+            build/SCM-WIND_Ver7.055.hex
+            build/SCM-WIND_Ver7.055.bin
