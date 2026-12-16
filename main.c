@@ -18,6 +18,7 @@
 	Measure_t				Measure[SensorMAX];
 	MCP3426_u				MCP3426;
 	WindGust_t				WindGust[2];
+	volatile uint16_t			WdFastTick = 0;
 
 	#define StartAddr ((u32) 0x0800FC00)
 	#define EndAddr   ((u32) 0x0800FCFF)
@@ -71,6 +72,7 @@ void TMR2_Interrupt_Config(void)
 void TIM2_IRQHandler(void)
 {
 	if(TIM_GetITStatus(TIM2, TIM_IT_Update) != RESET)	{
+		if(WdFastTick < 1000)	WdFastTick++;
 		if(++CommonVal.mSecCounter >= 250)	{
 			CommonVal.mSecCounter = 0;
 			if(++CommonVal.mSec >= 4)	{
@@ -331,6 +333,7 @@ int main(void)
 	Com1_Init(115200, UART_DataBit_08, UART_PariBit_NO, UART_StopBit_01);
 
 	GPIO_Peripheral_MCP3426_WDD();
+	SetConfig_MCP3426_WDD(0);
 
 	Com1.RxSp  = Com1.RxEp  = 0;
 	Com1.TxSp  = Com1.TxEp  = 0;
@@ -370,8 +373,18 @@ int main(void)
 			Sample_Frequency(WS2);
 		}
 
-		if(CommonVal.SampleTime >= 1)	{
+		if(WdFastTick >= 30)	{
+			WdFastTick = 0;
 			Read_MCP3426_WDD();
+			Measure[WD1].MeasureData = WD_Calculate(WD1, Measure[WD1].NowAD_Val);
+			Measure[WD2].MeasureData = WD_Calculate(WD2, Measure[WD2].NowAD_Val);
+			if(CommonVal.MasterRxCNT >= 12)	{
+				Measure[WD1].RealData = Measure[WD1].MeasureData;
+				Measure[WD2].RealData = Measure[WD2].MeasureData;
+			}
+		}
+
+		if(CommonVal.SampleTime >= 1)	{
 			for(CH=0; CH<4; CH++)	{
 				Measure[CH].SensorStatus = 0;
 				switch(CH)	{

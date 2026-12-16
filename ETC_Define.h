@@ -8,7 +8,7 @@
 //[*]---------------------------------------------------------------------------[*]
 #define SETUP_PROGRAM_VERSION       5.364f
 #define TMR_VERSION                 0.298f
-#define WIN_VERSION                 7.056f
+#define WIN_VERSION                 7.058f
 #define DWI_VERSION                 3.230f
 #define ANL_VERSION                 0.302f
 #define TMP_VERSION                 0.302f

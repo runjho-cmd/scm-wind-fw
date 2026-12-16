@@ -1,9 +1,17 @@
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 //[*]	File : MCP3426_WDD.C
-//[*]	Date : 2016-02-28 (Updated v3 / Ver 7.056: RM Young 05103/05106 Open-Angle & Floating Wiper Random-Value Filter)
-//[*]	Program version : 1.2	Copyright U&I inc,co.
+//[*]	Date : 2016-02-28 (Updated v5 / Ver 7.058: 355-Deg Edge Contact-Resistance Rising-Trend Blocker)
+//[*]	Program version : 1.4	Copyright U&I inc,co.
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	풍향센서 Model : Potentiometer (RM Young 05103 / 05106 355 deg electrical, 5 deg open-angle deadband)
+//[*]	실측 현상 기반 보완 (Ver 7.058):
+//[*]	  - 0도에서 역방향(CCW)으로 355도 진입 시 와이퍼 접촉저항(Rc) 감소로 인해
+//[*]	    276 -> 279 -> 342 -> 353 -> 355~356도로 조금씩 상승하는 난수 발생.
+//[*]	  - [GATE 1A] 역방향 안착 기준을 335도 -> 353.0도 이상으로 상향 (276~352도 구간 접촉저항 난수 완전 차단).
+//[*]	  - [GATE 1B] 고속 역방향 통과 시에는 '단조 감소(CCW)' 추세(352->348->344->340)만 허용하여
+//[*]	              상승 추세(276->279->342->353) 가짜 값을 100% 차단.
+//[*]	  - [GATE 3] 중간 대역 정지 복구 기준을 3.6초(60샘플) & 폭 0.6도 이내로 강화하여
+//[*]	             276~279도(3도 흔들림) 경계 정체 시 오인 해제 원천 차단.
+//[*]	  - [정방향 0도 구간] 하단 0.8~1.2도 최소 히스테리시스 유지 -> 센서 고유 5도 오픈각 폭 유지.
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 	#include "main.h"
 	#include "ETC_Define.h"
@@ -11,22 +19,42 @@
 	#include "External_INT.h"
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	RM Young 05103 / 05106 오픈각(5도 데드밴드) 플로팅 난수 / 경계 저항 불안정 필터 상태 구조체
+//[*]	고속 오픈각 / 355도 경계 접촉저항 난수 차단 필터 상태 구조체
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-	#define WD_SMOOTH_LEN	4
+	#define WD_SMOOTH_LEN	3
 
 typedef struct {
 	uint8_t		init;					// 필터 초기화 여부
-	uint8_t		in_deadband;			// 오픈각(데드밴드) 진입 상태
-	uint8_t		has_prev_raw;			// 직전 raw 샘플 존재 여부
-	uint8_t		cand_cnt;				// 급변/이탈 후보 연속 일치 횟수
-	 int8_t		cand_dir;				// 후보 회전 방향 (+1: CW, -1: CCW, 0: 정지)
-	uint8_t		unstable_cnt;			// 연속 난수 급변(플로팅) 카운터
+	uint8_t		in_open;				// 오픈각(0.0도) 잠금 상태
 	uint8_t		buf_pos;				// 원형 평균 버퍼 인덱스
-	float		stable_deg;				// 최종 확정 풍향 (Offset 적용 전, 0.0 ~ 359.9)
+
+	// STATE_OPEN 이탈 게이트 상태
+	uint8_t		g1a_cnt;				// GATE 1A: 353도 이상 정상 끝단 안착 카운트
+	float		g1a_last;
+
+	uint8_t		g1b_cnt;				// GATE 1B: 고속 CCW 단조 감소 통과 카운트
+	float		g1b_first;
+	float		g1b_last;
+
+	uint8_t		g2_cnt;					// GATE 2: 정방향(CW) 1.2~20도 이탈 카운트
+	float		g2_first;
+	float		g2_last;
+	float		g2_min;
+	float		g2_max;
+
+	uint8_t		g3_cnt;					// GATE 3: 중간 대역 초고안정(<=0.6도, 3.6초) 복구 카운트
+	float		g3_min;
+	float		g3_max;
+
+	// STATE_TRACK 이상 점프 / CW 오픈각 진입 감지 상태
+	uint8_t		drop_cnt;				// 340도 이상에서 급하강(CW 오픈각 진입) 카운트
+	uint8_t		jump_cnt;				// 대폭 점프 안정성 확인 카운트
+	float		jump_ref;
+	float		jump_min;
+	float		jump_max;
+
+	float		stable_deg;				// 최종 확정 풍향 (Offset 미적용, 0.0 ~ 359.9)
 	float		last_valid_raw;			// 직전 확정 raw 풍향
-	float		prev_raw;				// 직전 raw 풍향 (샘플 간 지터 측정용)
-	float		cand_deg;				// 후보 풍향
 	float		angle_buf[WD_SMOOTH_LEN];
 	int32_t		clean_ad;				// 로거 보고용 정제 AD 값
 } WD_Filter_t;
@@ -34,7 +62,7 @@ typedef struct {
 	static WD_Filter_t	wd_flt[2] = { {0}, {0} };
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	원형 각도 차이 및 원형(벡터) 평균 유틸리티 — 355도 <-> 0도 경계에서 180도(남풍) 왜곡 원천 차단
+//[*]	원형 각도 차이 및 원형(벡터) 평균 유틸리티
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 static float WD_SignedCircDiff(float new_deg, float old_deg)
 {
@@ -70,32 +98,6 @@ static float WD_CircMean(const float *buf, uint8_t len)
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	실제 교정된 AD 상/하한 추출 (2포인트 / 5포인트 / 9포인트 / 공장초기화 모두 정확히 대응)
-//[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-static void WD_GetCalBounds(uint8_t ch, int32_t *ad_min, int32_t *ad_max)
-{
-	uint8_t	i;
-	int32_t	lo, hi;
-
-	lo = (int32_t)CFG.P.CH[ch].ADvalue[0];
-	if(lo < 0)	lo = 0;
-
-	hi = (int32_t)CFG.P.CH[ch].ADvalue[1];
-	for(i = 1; i < 9; i++) {
-		if((int32_t)CFG.P.CH[ch].ADvalue[i] > lo) {
-			hi = (int32_t)CFG.P.CH[ch].ADvalue[i];
-			if(CFG.P.CH[ch].ReferValue[i] >= 350.0f) {
-				break;
-			}
-		}
-	}
-	if((hi - lo) < 1000)	hi = 32767;
-
-	*ad_min = lo;
-	*ad_max = hi;
-}
-
-//[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 //[*]	교정 테이블 기반 Raw AD -> Raw 각도 변환 (Offset 미적용, 0.0 ~ 360.0)
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 static float WD_RawADToDeg(uint8_t ch, int32_t val)
@@ -124,183 +126,247 @@ static float WD_RawADToDeg(uint8_t ch, int32_t val)
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	오픈각 이탈 및 급변 후보 안정성 검증 (정지 유지 또는 동일 방향 연속 회전만 허용, 난수 점프 완전 차단)
+//[*]	오픈각 진입 / 정상 추적 전환 헬퍼
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-static uint8_t WD_UpdateCandidate(WD_Filter_t *f, float raw_deg, uint8_t from_deadband)
+static void WD_ResetGates(WD_Filter_t *f)
 {
-	float	sd, ad;
-	uint8_t	in_exit_zone, req;
-	int8_t	step_dir;
+	f->g1a_cnt  = 0;
+	f->g1b_cnt  = 0;
+	f->g2_cnt   = 0;
+	f->g3_cnt   = 0;
+	f->drop_cnt = 0;
+	f->jump_cnt = 0;
+}
 
-	if(f->cand_cnt == 0) {
-		f->cand_deg = raw_deg;
-		f->cand_cnt = 1;
-		f->cand_dir = 0;
-		return 0;
-	}
+static void WD_EnterOpen(WD_Filter_t *f, int32_t ad_zero)
+{
+	uint8_t i;
+	f->in_open        = 1;
+	f->init           = 1;
+	f->stable_deg     = 0.0f;
+	f->last_valid_raw = 0.0f;
+	f->buf_pos        = 0;
+	WD_ResetGates(f);
+	for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = 0.0f;
+	f->clean_ad       = ad_zero;
+}
 
-	sd = WD_SignedCircDiff(raw_deg, f->cand_deg);
-	ad = (sd < 0.0f) ? -sd : sd;
-
-	if(ad <= 10.0f) {
-		f->cand_cnt++;
-		f->cand_deg = raw_deg;
-	} else if(ad <= 22.0f) {
-		step_dir = (sd > 0.0f) ? 1 : -1;
-		if((f->cand_dir == 0) || (f->cand_dir == step_dir)) {
-			f->cand_dir = step_dir;
-			f->cand_cnt++;
-			f->cand_deg = raw_deg;
-		} else {
-			f->cand_deg = raw_deg;
-			f->cand_cnt = 1;
-			f->cand_dir = 0;
-		}
-	} else {
-		f->cand_deg = raw_deg;
-		f->cand_cnt = 1;
-		f->cand_dir = 0;
-	}
-
-	in_exit_zone = ((raw_deg <= 40.0f) || (raw_deg >= 320.0f)) ? 1 : 0;
-	if(from_deadband) {
-		req = in_exit_zone ? 3 : 4;
-	} else {
-		req = (in_exit_zone || (f->cand_dir == 0)) ? 3 : 4;
-	}
-
-	return (f->cand_cnt >= req) ? 1 : 0;
+static void WD_CommitTrack(WD_Filter_t *f, float deg, int32_t raw_ad)
+{
+	uint8_t i;
+	f->in_open        = 0;
+	f->init           = 1;
+	f->stable_deg     = (deg >= 359.9f) ? 0.0f : deg;
+	f->last_valid_raw = deg;
+	f->buf_pos        = 0;
+	WD_ResetGates(f);
+	for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = deg;
+	f->clean_ad       = raw_ad;
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	오픈각(5도 데드밴드) + 플로팅 난수 차단 필터 1스텝 처리
+//[*]	하드웨어 맞춤 고속(16.7Hz, 60ms/샘플) 오픈각 & 355도 경계 접촉저항 난수 차단 필터
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 {
 	WD_Filter_t	*f = &wd_flt[idx];
-	int32_t		ad_min, ad_max, span;
-	int32_t		db_hi_enter, db_hi_exit, db_lo_enter, db_lo_exit;
-	uint8_t		i, is_hi_db, is_lo_db, near_north;
-	float		raw_deg, raw_delta, jump, max_step;
+	int32_t		ad_zero = (int32_t)CFG.P.CH[ch].ADvalue[0];
+	float		raw_deg, delta, step_d, jump, max_step, rel, nmin, nmax, max_span;
+	uint8_t		near_north, in_mid, req;
 
-	WD_GetCalBounds(ch, &ad_min, &ad_max);
-	span = ad_max - ad_min;
-	if(span < 1000)		span = 32767;
+	if(ad_zero < 0)		ad_zero = 0;
 
-	// 상단 오픈각 경계(353.5도 진입 / 352.0도 해제), 하단 0도 경계(2.0도 진입 / 3.0도 해제)
-	db_hi_enter = ad_max - (int32_t)((float)span * 6.5f / 360.0f);
-	db_hi_exit  = ad_max - (int32_t)((float)span * 8.0f / 360.0f);
-	db_lo_enter = ad_min + (int32_t)((float)span * 2.0f / 360.0f);
-	db_lo_exit  = ad_min + (int32_t)((float)span * 3.0f / 360.0f);
-
-	is_hi_db = ((raw_ad >= db_hi_enter) || (raw_ad >= 32700) || (f->in_deadband && (raw_ad > db_hi_exit))) ? 1 : 0;
-	is_lo_db = ((raw_ad <= db_lo_enter) || (f->in_deadband && (raw_ad < db_lo_exit))) ? 1 : 0;
-
-	// 1) 상/하단 오픈각 및 경계 영역 -> 즉시 0.0도 고정
-	if(is_hi_db || is_lo_db) {
-		f->in_deadband    = 1;
-		f->init           = 1;
-		f->stable_deg     = 0.0f;
-		f->last_valid_raw = 0.0f;
-		f->prev_raw       = 0.0f;
-		f->has_prev_raw   = 1;
-		f->cand_cnt       = 0;
-		f->cand_dir       = 0;
-		f->unstable_cnt   = 0;
-		f->buf_pos        = 0;
-		for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = 0.0f;
-		f->clean_ad = ad_min;
+	// ADC 풀스케일 포화 보호
+	if(raw_ad >= 32750) {
+		WD_EnterOpen(f, ad_zero);
 		return;
 	}
 
 	raw_deg = WD_RawADToDeg(ch, raw_ad);
 
-	// 초기 부팅 첫 유효 샘플
+	// 1) 풀다운 회로(R38 to GND) 기반 오픈각 진입 판정 (하단 0.8~1.2도 최소 폭 유지)
+	if((raw_deg <= 0.8f) || (f->in_open && (raw_deg <= 1.2f))) {
+		WD_EnterOpen(f, ad_zero);
+		return;
+	}
+
+	// 부팅 직후 첫 유효 샘플
 	if(!f->init) {
-		f->init           = 1;
-		f->in_deadband    = 0;
-		f->stable_deg     = raw_deg;
-		f->last_valid_raw = raw_deg;
-		f->prev_raw       = raw_deg;
-		f->has_prev_raw   = 1;
-		f->cand_cnt       = 0;
-		f->cand_dir       = 0;
-		f->unstable_cnt   = 0;
-		f->buf_pos        = 0;
-		for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = raw_deg;
-		f->clean_ad = raw_ad;
+		WD_CommitTrack(f, raw_deg, raw_ad);
 		return;
 	}
 
-	// 샘플 간 지터(난수 급변) 감지
-	raw_delta = f->has_prev_raw ? WD_CircDiff(raw_deg, f->prev_raw) : 0.0f;
-	f->prev_raw     = raw_deg;
-	f->has_prev_raw = 1;
+	// 2) 현재 오픈각(0.0도) 잠금 상태
+	if(f->in_open) {
+		// [GATE 1A] 역방향(CCW) 355도 실제 트랙 끝단 안착 (353.0도 이상, 스텝 <= 2.5도, 3연속 샘플 = 0.18초)
+		//           -> 276~279~342~352도 구간에서 접촉저항 감소로 상승하는 난수 100% 차단!
+		if(raw_deg >= 353.0f) {
+			step_d = raw_deg - f->g1a_last;
+			if(step_d < 0.0f)	step_d = -step_d;
 
-	if(raw_delta > 28.0f) {
-		if(f->unstable_cnt < 10)	f->unstable_cnt++;
-	} else {
-		f->unstable_cnt = 0;
-	}
-
-	near_north = (f->in_deadband || (f->last_valid_raw <= 15.0f) || (f->last_valid_raw >= 340.0f)) ? 1 : 0;
-
-	// 2) 북쪽 경계에서 플로팅 난수 연속 발생(2회 이상) 또는 전역 연속 난수(3회 이상) -> 데드밴드(0.0도) 강제 잠금
-	if((near_north && (f->unstable_cnt >= 2)) || (f->unstable_cnt >= 3)) {
-		f->in_deadband    = 1;
-		f->stable_deg     = 0.0f;
-		f->last_valid_raw = 0.0f;
-		f->cand_deg       = raw_deg;
-		f->cand_cnt       = 1;
-		f->cand_dir       = 0;
-		f->buf_pos        = 0;
-		for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = 0.0f;
-		f->clean_ad = ad_min;
-		return;
-	}
-
-	// 3) 현재 오픈각(데드밴드) 잠금 상태 -> 3~4회 연속 안정 샘플 확인 전까지 0.0도 유지
-	if(f->in_deadband) {
-		if(WD_UpdateCandidate(f, raw_deg, 1)) {
-			f->in_deadband    = 0;
-			f->unstable_cnt   = 0;
-			f->stable_deg     = f->cand_deg;
-			f->last_valid_raw = f->cand_deg;
-			f->buf_pos        = 0;
-			for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = f->cand_deg;
-			f->cand_cnt       = 0;
-			f->cand_dir       = 0;
-			f->clean_ad       = raw_ad;
+			if(f->g1a_cnt == 0) {
+				f->g1a_cnt  = 1;
+				f->g1a_last = raw_deg;
+			} else if(step_d <= 2.5f) {
+				f->g1a_cnt++;
+				f->g1a_last = raw_deg;
+			} else {
+				f->g1a_cnt  = 1;
+				f->g1a_last = raw_deg;
+			}
+			if(f->g1a_cnt >= 3) {
+				WD_CommitTrack(f, raw_deg, raw_ad);
+				return;
+			}
 		} else {
-			f->clean_ad = ad_min;
+			f->g1a_cnt = 0;
 		}
+
+		// [GATE 1B] 고속 역방향(CCW) 통과 감지: 280~353도 구간에서 '단조 감소(-)' 추세가
+		//           5연속 샘플(0.30초) & 누적 5.0도 이상 하강 시에만 해제 (상승 경향 난수 완전 배제)
+		if((raw_deg >= 280.0f) && (raw_deg < 353.0f)) {
+			if(f->g1b_cnt == 0) {
+				f->g1b_cnt   = 1;
+				f->g1b_first = raw_deg;
+				f->g1b_last  = raw_deg;
+			} else {
+				delta = raw_deg - f->g1b_last;	// 진짜 역방향 회전이면 반드시 음수(-)
+				if((delta <= -0.4f) && (delta >= -15.0f)) {
+					f->g1b_cnt++;
+					f->g1b_last = raw_deg;
+				} else {
+					f->g1b_cnt   = 1;
+					f->g1b_first = raw_deg;
+					f->g1b_last  = raw_deg;
+				}
+			}
+			if((f->g1b_cnt >= 5) && ((f->g1b_first - f->g1b_last) >= 5.0f)) {
+				WD_CommitTrack(f, raw_deg, raw_ad);
+				return;
+			}
+		} else {
+			f->g1b_cnt = 0;
+		}
+
+		// [GATE 2] 정방향(CW) 0도 옆 트랙 안착 (1.2 ~ 20.0도, 4연속 샘플 = 0.24초)
+		if((raw_deg > 1.2f) && (raw_deg <= 20.0f)) {
+			step_d = raw_deg - f->g2_last;
+			if(step_d < 0.0f)	step_d = -step_d;
+
+			if(f->g2_cnt == 0) {
+				f->g2_cnt   = 1;
+				f->g2_first = raw_deg;
+				f->g2_last  = raw_deg;
+				f->g2_min   = raw_deg;
+				f->g2_max   = raw_deg;
+			} else if(step_d <= 4.0f) {
+				f->g2_cnt++;
+				f->g2_last = raw_deg;
+				if(raw_deg < f->g2_min)		f->g2_min = raw_deg;
+				if(raw_deg > f->g2_max)		f->g2_max = raw_deg;
+			} else {
+				f->g2_cnt   = 1;
+				f->g2_first = raw_deg;
+				f->g2_last  = raw_deg;
+				f->g2_min   = raw_deg;
+				f->g2_max   = raw_deg;
+			}
+			if((f->g2_cnt >= 4) && ((f->g2_max - f->g2_min) <= 12.0f) && (f->g2_last >= (f->g2_first - 1.5f))) {
+				WD_CommitTrack(f, raw_deg, raw_ad);
+				return;
+			}
+		} else {
+			f->g2_cnt = 0;
+		}
+
+		// [GATE 3] 중간 대역(20.0 ~ 353.0도) 정지 복구 안전장치:
+		//          접촉저항 난수(276~279 등, 폭 > 0.6도 또는 상승 드리프트)는 영구 차단하고,
+		//          실제 저항 트랙 위 완전 정지(3.6초간 폭 <= 0.6도 초고안정) 시에만 복구
+		if((raw_deg > 20.0f) && (raw_deg < 353.0f)) {
+			if(f->g3_cnt == 0) {
+				f->g3_cnt = 1;
+				f->g3_min = raw_deg;
+				f->g3_max = raw_deg;
+			} else {
+				nmin = (raw_deg < f->g3_min) ? raw_deg : f->g3_min;
+				nmax = (raw_deg > f->g3_max) ? raw_deg : f->g3_max;
+				if((nmax - nmin) <= 0.6f) {
+					if(f->g3_cnt < 250)		f->g3_cnt++;
+					f->g3_min = nmin;
+					f->g3_max = nmax;
+				} else {
+					f->g3_cnt = 1;
+					f->g3_min = raw_deg;
+					f->g3_max = raw_deg;
+				}
+			}
+			if(f->g3_cnt >= 60) {
+				WD_CommitTrack(f, raw_deg, raw_ad);
+				return;
+			}
+		} else {
+			f->g3_cnt = 0;
+		}
+
+		f->clean_ad = ad_zero;
 		return;
 	}
 
-	// 4) 정상 추적 구간
+	// 3) 정상 추적 구간 (STATE_TRACK)
 	jump     = WD_CircDiff(raw_deg, f->last_valid_raw);
-	max_step = near_north ? 18.0f : 40.0f;
+	max_step = (f->last_valid_raw >= 348.0f) ? 10.0f : 15.0f;
 
-	if((jump <= max_step) && (f->unstable_cnt < 2)) {
-		f->cand_cnt       = 0;
-		f->cand_dir       = 0;
+	if(jump <= max_step) {
+		f->drop_cnt       = 0;
+		f->jump_cnt       = 0;
 		f->last_valid_raw = raw_deg;
 		f->angle_buf[f->buf_pos++] = raw_deg;
-		if(f->buf_pos >= WD_SMOOTH_LEN)	f->buf_pos = 0;
-		f->stable_deg = WD_CircMean(f->angle_buf, WD_SMOOTH_LEN);
-		f->clean_ad   = raw_ad;
-	} else {
-		// 갑작스러운 대폭 점프(플로팅 스파이크 또는 고속 회전): 기존 값 유지하며 연속 안정성 확인
-		if(WD_UpdateCandidate(f, raw_deg, near_north)) {
-			f->unstable_cnt   = 0;
-			f->stable_deg     = f->cand_deg;
-			f->last_valid_raw = f->cand_deg;
-			f->buf_pos        = 0;
-			for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = f->cand_deg;
-			f->cand_cnt       = 0;
-			f->cand_dir       = 0;
-			f->clean_ad       = raw_ad;
+		if(f->buf_pos >= WD_SMOOTH_LEN)		f->buf_pos = 0;
+		f->stable_deg     = WD_CircMean(f->angle_buf, WD_SMOOTH_LEN);
+		f->clean_ad       = raw_ad;
+		return;
+	}
+
+	// 정방향(CW) 355도 -> 오픈각 진입 시 접촉저항 급감/RC 방전(355 -> 342 -> 279 -> 0) 즉시 감지 -> 0.0도 직행
+	if((f->last_valid_raw >= 340.0f) && (raw_deg < (f->last_valid_raw - 10.0f))) {
+		f->drop_cnt++;
+		if(f->drop_cnt >= 2) {
+			WD_EnterOpen(f, ad_zero);
 		}
+		return;
+	} else {
+		f->drop_cnt = 0;
+	}
+
+	// 갑작스러운 대폭 점프: 북쪽 인접 시 중간 대역 점프는 엄격 차단(3.0초, 0.6도 폭)
+	near_north = ((f->last_valid_raw >= 340.0f) || (f->last_valid_raw <= 20.0f)) ? 1 : 0;
+	in_mid     = ((raw_deg > 20.0f) && (raw_deg < 353.0f)) ? 1 : 0;
+	req        = (near_north && in_mid) ? 50 : 8;
+	max_span   = (near_north && in_mid) ? 0.6f : 3.0f;
+
+	if(f->jump_cnt == 0) {
+		f->jump_cnt = 1;
+		f->jump_ref = raw_deg;
+		f->jump_min = 0.0f;
+		f->jump_max = 0.0f;
+	} else {
+		rel  = WD_SignedCircDiff(raw_deg, f->jump_ref);
+		nmin = (rel < f->jump_min) ? rel : f->jump_min;
+		nmax = (rel > f->jump_max) ? rel : f->jump_max;
+		if((nmax - nmin) <= max_span) {
+			if(f->jump_cnt < 250)	f->jump_cnt++;
+			f->jump_min = nmin;
+			f->jump_max = nmax;
+		} else {
+			f->jump_cnt = 1;
+			f->jump_ref = raw_deg;
+			f->jump_min = 0.0f;
+			f->jump_max = 0.0f;
+		}
+	}
+
+	if(f->jump_cnt >= req) {
+		WD_CommitTrack(f, raw_deg, raw_ad);
 	}
 }
 
@@ -394,8 +460,8 @@ uint8_t	Get_Byte_MCP3426_WDD(uint8_t Ack)
 		if(DAT_WD_READ)		SampleVal |= i;			// Input signal the Inverting.
 		CLK_WD_LO;			Delay_us(I2C_DEL);
 	}
-	if(Ack)			DAT_WD_HI;						// Data를 High로  Ack.
-	else			DAT_WD_LO;						// Data를 Low 로 nAck.
+	if(Ack)			DAT_WD_HI;						// Data를 High로  nAck.
+	else			DAT_WD_LO;						// Data를 Low 로  Ack.
 					Delay_us(I2C_DEL);
 	CLK_WD_HI;		Delay_us(I2C_DEL);
 	CLK_WD_LO;		Delay_us(I2C_DEL);
@@ -405,7 +471,7 @@ uint8_t	Get_Byte_MCP3426_WDD(uint8_t Ack)
 	return	SampleVal;
 }
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	Device Application
+//[*]	Device Application (14-bit 60 SPS 고속 모드: 16.7ms 변환, 0.05도 분해능, <<2 스케일링으로 기존 16-bit 교정값 100% 호환)
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 void SetConfig_MCP3426_WDD(uint8_t Ch)
 {
@@ -413,9 +479,9 @@ void SetConfig_MCP3426_WDD(uint8_t Ch)
 
 	MCP3426.Bits.Ready	    = 1;
 	MCP3426.Bits.Channel    = Ch;					// 0 ~ 1
-	MCP3426.Bits.Conversion = 1;
-	MCP3426.Bits.SampleRate	= 2;					// 2 = 16 Bit
-	MCP3426.Bits.Gain		= 0;					// Default 0=x1,	1=x2,	2=x4,	3=x8
+	MCP3426.Bits.Conversion = 1;					// Continuous Conversion
+	MCP3426.Bits.SampleRate	= 1;					// 1 = 14 Bit (60 SPS, 16.7ms / 22.2ms max)
+	MCP3426.Bits.Gain		= 0;					// Default 0=x1
 
 	CFG_Val = MCP3426.Bytes[0];
 
@@ -428,7 +494,7 @@ void SetConfig_MCP3426_WDD(uint8_t Ch)
 void Read_MCP3426_WDD(void)
 {
 	uint8_t		i, Ack, GetData, ch, idx;
-	int16_t		GetVal;
+	int16_t		Raw14, GetVal;
 	int32_t		TotVal;
 
 	Start_I2C_MCP3426_WDD();
@@ -436,15 +502,17 @@ void Read_MCP3426_WDD(void)
 
 	Ack = 0;
 	GetData = Get_Byte_MCP3426_WDD(Ack);
-	GetVal  = GetData << 8;
+	Raw14   = (int16_t)((uint16_t)GetData << 8);
 
 	Ack = 1;
 	GetData = Get_Byte_MCP3426_WDD(Ack);
-	GetVal |= GetData;
-
-	if(GetVal < 0)	GetVal = 0;
+	Raw14  |= (int16_t)GetData;
 
 	Stop_I2C_MCP3426_WDD();
+
+	if(Raw14 < 0)		Raw14 = 0;
+	if(Raw14 > 8191)	Raw14 = 8191;
+	GetVal = (int16_t)(Raw14 << 2);					// 14-bit(0..8191) -> 16-bit 스케일(0..32764) 1:1 변환
 
 	if(CommonVal.SampleChannel == 0)	{
 		ch  = WD1;
@@ -457,11 +525,11 @@ void Read_MCP3426_WDD(void)
 	}
 
 	if(SET_PIN != _ON)	{
-		// 일반 운용 모드: 오픈각(데드밴드) + 플로팅 난수 차단 필터 항시 적용 (모델코드 누락/차이 영향 없음)
+		// 일반 운용 모드: 16.7Hz 고속 오픈각 & 355도 경계 접촉저항 난수 차단 필터 적용
 		WD_FilterStep(ch, idx, (int32_t)GetVal);
 		Measure[ch].NowAD_Val = wd_flt[idx].clean_ad;
 	} else	{
-		// 하드웨어 교정 모드(SET_PIN == _ON): 기존 원시 이동평균 방식 그대로 유지
+		// 하드웨어 교정 모드(SET_PIN == _ON): 원시 이동평균 방식 유지
 		wd_flt[idx].init = 0;
 		Measure[ch].SampleAD[Measure[ch].SamplePos++] = GetVal;
 		if(Measure[ch].SamplePos >= SampleBUFF)	Measure[ch].SamplePos = 0;

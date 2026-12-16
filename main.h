@@ -146,6 +146,7 @@ typedef	struct	{
 	extern	ComPort_t	Com1;
 	extern	Measure_t	Measure[SensorMAX];
 	extern	WindGust_t	WindGust[2];
+	extern	volatile uint16_t	WdFastTick;
 
 	extern	void		GPIO_Configuration		(void);
 	extern	void		RCC_Configuration		(void);

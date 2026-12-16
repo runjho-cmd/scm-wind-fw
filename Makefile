@@ -1,4 +1,4 @@
-TARGET = SCM-WIND_Ver7.056
+TARGET = SCM-WIND_Ver7.058
 
 CC = arm-none-eabi-gcc
 OBJCOPY = arm-none-eabi-objcopy
