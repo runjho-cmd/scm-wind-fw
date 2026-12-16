@@ -1,16 +1,18 @@
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 //[*]	File : MCP3426_WDD.C
-//[*]	Date : 2016-02-28 (Updated v8 / Ver 7.061: Ultra-Narrow 0-Deg Zone Matching True Physical Open Angle)
-//[*]	Program version : 1.7	Copyright U&I inc,co.
+//[*]	Date : 2016-02-28 (Updated v9 / Ver 7.062: Responsive CCW Exit from 0 Deg & Clean 357->354 Roll-Off Guard)
+//[*]	Program version : 1.8	Copyright U&I inc,co.
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	실측 현상 기반 0도 구간 최소화 (Ver 7.061):
-//[*]	  - Ver 7.060의 0도 범위(353도 ~ 2도, 약 9도)를 센서 고유 물리적 오픈각(약 356~357도 ~ 0.7도, 약 4~5도)으로 축소.
-//[*]	  1) 하단 0도 경계 축소: 진입 <= 0.3도, 해제 > 0.5도, GATE 2 확인 2샘플(0.12초) -> 약 0.6~0.8도에서 즉시 이탈.
-//[*]	  2) 상단 정방향(CW) 추적 확장: 353.5도 조기 스냅 제거 -> 355~357도 실제 피크까지 정상 표시.
-//[*]	     정방향 상승(>=2.5도)으로 354.5도 이상 도달 후 피크 대비 0.8도 이상 하강(접촉저항 롤오프 시작) 시
-//[*]	     즉시 0.0도(`open_from_top = 1`)로 잠금하여 357->354->276 역행 및 정지 후 재시작 누설 원천 차단.
-//[*]	  3) 상단 역방향(CCW) 복귀 확장: 276~354.9도 상승 접촉저항 난수는 계속 100% 차단하고,
-//[*]	     355.0도 이상 실제 트랙 안착 시 즉시(0.12~0.24초) 355~357도부터 매끄럽게 추적 재개.
+//[*]	실측 현상 기반 최종 보완 (Ver 7.062):
+//[*]	  - Ver 7.061에서 0도에서 역방향(CCW)으로 돌릴 때 350도까지 0.0도로 잡히던 원인 해결:
+//[*]	    1) GATE 1A의 `abs_d <= 2.0` 조건을 `abs_d <= 4.5`로 완화하고, 353.0도 이상에서 정체/감소 시작 시
+//[*]	       2연속(0.12초)이면 즉시 복귀하도록 확장(355도 미만 상단 끝단 편차 대응).
+//[*]	    2) GATE 1B의 `delta >= -15.0` 및 `delta <= -0.4` 조건을 `delta <= -0.25` 및 `delta >= -25.0`으로 완화하고,
+//[*]	       3연속(0.18초) 및 누적 3.0도 이상 하강 시 즉시 복귀하도록 단축(276~353도 역방향 회전 즉시 추종).
+//[*]	    3) GATE 3의 중간 대역 정지 복구 기준을 50샘플(3.0초) -> 20샘플(1.2초, 폭 <= 0.8도)로 단축하여
+//[*]	       역방향 회전 후 멈췄을 때 350도 등에서도 빠르게 정상 각도로 복구.
+//[*]	  - 정방향(CW) 357->354도 접촉저항 강하 역행 차단(`open_from_top = 1`, 피크 대비 0.8도 하강 시 즉시 0.0도) 및
+//[*]	    하단 0.3/0.5도 초협소 0도 구간은 그대로 유지.
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 	#include "main.h"
 	#include "ETC_Define.h"
@@ -18,14 +20,14 @@
 	#include "External_INT.h"
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	초협소 0도 구간 / 양방향 오픈각 필터 상수 및 상태 구조체
+//[*]	고속 오픈각 / 양방향 355~357도 경계 필터 상수 및 상태 구조체
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 	#define WD_SMOOTH_LEN		3
 	#define WD_LOWER_ENTER_DEG	0.3f		// 하단 0V 오픈각 진입 임계각
 	#define WD_LOWER_EXIT_DEG	0.5f		// 하단 0V 오픈각 해제 임계각
-	#define WD_UPPER_GATE_DEG	355.0f		// 역방향(CCW) 실제 상단 트랙 안착 하한각
+	#define WD_UPPER_GATE_DEG	353.0f		// 역방향(CCW) 상단 트랙 진입 하한각
 	#define WD_CW_ARM_DEG		354.5f		// 정방향(CW) 피크-딥 즉시 스냅 무장각
-	#define WD_CW_DIP_SNAP_DEG	0.8f		// 피크 대비 0.8도 이상 하강 시 즉시 0.0도 잠금
+	#define WD_CW_DIP_SNAP_DEG	0.8f		// 정방향 피크 대비 0.8도 이상 하강 시 즉시 0.0도 잠금
 
 typedef struct {
 	uint8_t		init;					// 필터 초기화 여부
@@ -34,11 +36,11 @@ typedef struct {
 	uint8_t		buf_pos;				// 원형 평균 버퍼 인덱스
 
 	// STATE_OPEN 이탈 게이트 상태
-	uint8_t		g1a_cnt;				// GATE 1A: 역방향(CCW) 355도 이상 안착 카운트
-	uint8_t		g1a_top_cnt;			// GATE 1A: 상단 정점 도달(정체 또는 감소 시작) 카운트
+	uint8_t		g1a_cnt;				// GATE 1A: 역방향(CCW) 353도 이상 안착 카운트
+	uint8_t		g1a_top_cnt;			// GATE 1A: 상단 정점 도달(정체/감소 시작) 카운트
 	float		g1a_last;
 
-	uint8_t		g1b_cnt;				// GATE 1B: 고속 역방향(CCW) 단조 감소 통과 카운트 (open_from_top==0 전용)
+	uint8_t		g1b_cnt;				// GATE 1B: 역방향(CCW) 단조 감소 통과 카운트 (open_from_top==0 전용)
 	float		g1b_first;
 	float		g1b_last;
 
@@ -46,14 +48,14 @@ typedef struct {
 	float		g2_first;
 	float		g2_last;
 
-	uint8_t		g3_cnt;					// GATE 3: 중간 대역 완전 정지(3.0초간 폭 <= 0.4도) 복구 안전장치
+	uint8_t		g3_cnt;					// GATE 3: 중간 대역 정지(1.2초간 폭 <= 0.8도) 복구 안전장치
 	float		g3_min;
 	float		g3_max;
 
 	// STATE_TRACK 정방향(CW) 상단 피크-딥 스냅 상태
-	uint8_t		cw_armed;				// 정방향 상단 접근(>=2.5도 상승 & >=354.5도) 무장 여부
+	uint8_t		cw_armed;				// 정방향 상단 접근 무장 여부
 	float		cw_rise_acc;			// 340도 이상 정방향 누적 상승각
-	float		cw_peak;				// 정방향 도달 최고 각도 (예: 356.5~357.0도)
+	float		cw_peak;				// 정방향 도달 최고 각도
 
 	// STATE_TRACK 이상 점프 / 급하강 감지 상태
 	uint8_t		drop_cnt;
@@ -174,7 +176,7 @@ static void WD_CommitTrack(WD_Filter_t *f, float deg, int32_t raw_ad)
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	초협소 0도 구간(0.3~0.5도 / 355~357도 피크-딥 즉시 스냅) 고속 필터 (Ver 7.061)
+//[*]	응답성 개선된 양방향 오픈각 경계 필터 (Ver 7.062)
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 {
@@ -207,10 +209,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 
 	// 2) 현재 오픈각(0.0도) 잠금 상태
 	if(f->in_open) {
-		// [GATE 2] 정방향(CW) 0.5 ~ 20.0도 트랙 이탈:
-		//          - 0V 통과 완료(`open_from_top == 0`) 시 2샘플(0.12초) 비하강으로 즉시 이탈 (약 0.6~0.8도!)
-		//          - 고속 회전으로 0.3도를 스쳐 지나간(`open_from_top == 1`) 경우에도 3샘플(0.18초) 비하강 시 복구
-		//          - RC 방전 꼬리(매 샘플 급감)는 `delta < -0.3` 조건으로 100% 차단
+		// [GATE 2] 정방향(CW) 0.5 ~ 20.0도 트랙 이탈
 		if((raw_deg > WD_LOWER_EXIT_DEG) && (raw_deg <= 20.0f)) {
 			if(f->g2_cnt == 0) {
 				f->g2_cnt   = 1;
@@ -236,9 +235,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 			f->g2_cnt = 0;
 		}
 
-		// [GATE 1A] 역방향(CCW) 355.0도 이상 실제 상단 트랙 안착 (`open_from_top == 0` 전용):
-		//           - 276~354.9도 접촉저항 상승 난수는 완전 차단
-		//           - 355.0도 이상에서 정점 도달(정체/감소 시작 2스텝 = 0.12초) 또는 4샘플(0.24초) 유지 시 즉시 355~357도 표시
+		// [GATE 1A] 역방향(CCW) 353.0도 이상 상단 트랙 안착 (`open_from_top == 0` 전용)
 		if((!f->open_from_top) && (raw_deg >= WD_UPPER_GATE_DEG)) {
 			if(f->g1a_cnt == 0) {
 				f->g1a_cnt     = 1;
@@ -247,9 +244,9 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 			} else {
 				delta = raw_deg - f->g1a_last;
 				abs_d = (delta < 0.0f) ? -delta : delta;
-				if(abs_d <= 2.0f) {
+				if(abs_d <= 4.5f) {
 					if(f->g1a_cnt < 250)	f->g1a_cnt++;
-					if(delta <= 0.3f) {
+					if(delta <= 0.4f) {
 						if(f->g1a_top_cnt < 250)	f->g1a_top_cnt++;
 					} else {
 						f->g1a_top_cnt = 0;
@@ -261,7 +258,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 					f->g1a_last    = raw_deg;
 				}
 			}
-			if((f->g1a_top_cnt >= 2) || (f->g1a_cnt >= 4)) {
+			if((f->g1a_top_cnt >= 2) || (f->g1a_cnt >= 3)) {
 				WD_CommitTrack(f, raw_deg, raw_ad);
 				return;
 			}
@@ -270,16 +267,16 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 			f->g1a_top_cnt = 0;
 		}
 
-		// [GATE 1B] 고속 역방향(CCW) 통과 감지: 280~355도 단조 감소(-) 5연속 & 누적 5도 하강 시 해제
-		//           (`open_from_top == 1` 정방향 저속 롤오프 중에는 완전 차단)
-		if((!f->open_from_top) && (raw_deg >= 280.0f) && (raw_deg < WD_UPPER_GATE_DEG)) {
+		// [GATE 1B] 역방향(CCW) 하강 회전 감지: 275~353도 구간에서 단조 감소(-) 3연속 & 누적 3.0도 하강 시 즉시 복귀
+		//           (`open_from_top == 1` 정방향 저속 롤오프 중에는 차단하여 357->354->276 역행 방지)
+		if((!f->open_from_top) && (raw_deg >= 275.0f) && (raw_deg < WD_UPPER_GATE_DEG)) {
 			if(f->g1b_cnt == 0) {
 				f->g1b_cnt   = 1;
 				f->g1b_first = raw_deg;
 				f->g1b_last  = raw_deg;
 			} else {
 				delta = raw_deg - f->g1b_last;
-				if((delta <= -0.4f) && (delta >= -15.0f)) {
+				if((delta <= -0.25f) && (delta >= -25.0f)) {
 					if(f->g1b_cnt < 250)	f->g1b_cnt++;
 					f->g1b_last = raw_deg;
 				} else {
@@ -288,7 +285,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 					f->g1b_last  = raw_deg;
 				}
 			}
-			if((f->g1b_cnt >= 5) && ((f->g1b_first - f->g1b_last) >= 5.0f)) {
+			if((f->g1b_cnt >= 3) && ((f->g1b_first - f->g1b_last) >= 3.0f)) {
 				WD_CommitTrack(f, raw_deg, raw_ad);
 				return;
 			}
@@ -296,9 +293,8 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 			f->g1b_cnt = 0;
 		}
 
-		// [GATE 3] 중간 대역(20.0 ~ 351.0도) 완전 정지 복구 안전장치 (3.0초간 폭 <= 0.4도 초고안정 시에만 복구)
-		//          -> 352~357도 접촉저항 강하 구간에서는 정지해도 절대 풀리지 않음!
-		if((raw_deg > 20.0f) && (raw_deg <= 351.0f)) {
+		// [GATE 3] 중간 대역(20.0 ~ 350.0도) 정지 복구 안전장치 (1.2초=20샘플간 폭 <= 0.8도 안정 시 복구)
+		if((raw_deg > 20.0f) && (raw_deg <= 350.0f)) {
 			if(f->g3_cnt == 0) {
 				f->g3_cnt = 1;
 				f->g3_min = raw_deg;
@@ -306,7 +302,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 			} else {
 				nmin = (raw_deg < f->g3_min) ? raw_deg : f->g3_min;
 				nmax = (raw_deg > f->g3_max) ? raw_deg : f->g3_max;
-				if((nmax - nmin) <= 0.4f) {
+				if((nmax - nmin) <= 0.8f) {
 					if(f->g3_cnt < 250)		f->g3_cnt++;
 					f->g3_min = nmin;
 					f->g3_max = nmax;
@@ -316,7 +312,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 					f->g3_max = raw_deg;
 				}
 			}
-			if(f->g3_cnt >= 50) {
+			if(f->g3_cnt >= 20) {
 				WD_CommitTrack(f, raw_deg, raw_ad);
 				return;
 			}
@@ -328,10 +324,7 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 		return;
 	}
 
-	// 3) 정상 추적 구간 (STATE_TRACK: 0.3 ~ 359.9도 전 구간 실시간 표시)
-	// [Ver 7.061 핵심] 정방향(CW) 상단 피크-딥 즉시 스냅:
-	// 정방향으로 354.5도 이상 올라간 뒤 최고점(예: 357도)에서 0.8도 이상 떨어지는 순간
-	// 357->354도 역행을 표시하지 않고 곧바로 0.0도(`open_from_top = 1`)로 잠금!
+	// 3) 정상 추적 구간 (STATE_TRACK)
 	if(f->cw_armed && (f->cw_peak >= WD_CW_ARM_DEG)) {
 		if(raw_deg > f->cw_peak) {
 			f->cw_peak = raw_deg;
@@ -349,8 +342,6 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 		f->drop_cnt = 0;
 		f->jump_cnt = 0;
 
-		// 340도 이상 구간에서 정방향 누적 상승(>= 2.5도)으로 354.5도 이상 도달 시 피크-딥 스냅 무장
-		// (역방향 GATE 1A 직후의 1도 미만 미세 상승에는 오작동하지 않음)
 		if(raw_deg >= 340.0f) {
 			if(sdiff > 0.1f) {
 				f->cw_rise_acc += sdiff;
@@ -384,7 +375,6 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 		return;
 	}
 
-	// 상단(>=340도)에서 갑작스러운 급하강 -> 즉시 0.0도(`open_from_top = 1`)
 	if((f->last_valid_raw >= 340.0f) && (raw_deg < (f->last_valid_raw - 10.0f))) {
 		f->drop_cnt++;
 		if(f->drop_cnt >= 2) {
@@ -395,11 +385,10 @@ static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 		f->drop_cnt = 0;
 	}
 
-	// 갑작스러운 대폭 점프: 북쪽 인접 시 중간 대역 점프 엄격 차단(3.0초, 0.4도 폭)
 	near_north = ((f->last_valid_raw >= 340.0f) || (f->last_valid_raw <= 20.0f)) ? 1 : 0;
 	in_mid     = ((raw_deg > 20.0f) && (raw_deg < WD_UPPER_GATE_DEG)) ? 1 : 0;
-	req        = (near_north && in_mid) ? 50 : 8;
-	max_span   = (near_north && in_mid) ? 0.4f : 3.0f;
+	req        = (near_north && in_mid) ? 40 : 8;
+	max_span   = (near_north && in_mid) ? 0.6f : 3.0f;
 
 	if(f->jump_cnt == 0) {
 		f->jump_cnt = 1;
@@ -582,7 +571,7 @@ void Read_MCP3426_WDD(void)
 	}
 
 	if(SET_PIN != _ON)	{
-		// 일반 운용 모드: 16.7Hz 초협소 0도 구간 & 피크-딥 즉시 스냅 필터 적용
+		// 일반 운용 모드: 16.7Hz 고속 응답성 개선 필터 적용
 		WD_FilterStep(ch, idx, (int32_t)GetVal);
 		Measure[ch].NowAD_Val = wd_flt[idx].clean_ad;
 	} else	{
