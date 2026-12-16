@@ -1,13 +1,15 @@
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 //[*]	File : MCP3426_WDD.C
-//[*]	Date : 2016-02-28 (Updated v10 / Ver 7.063: 357-Deg Max Cal Ref -> >=356.0 Deg Wraps to 0.0)
-//[*]	Program version : 1.9	Copyright U&I inc,co.
+//[*]	Date : 2016-02-28 (Updated v11 / Ver 7.064: 3-State Clean Open(0.0) -> TopPad(359.9) -> Track(<=355.6))
+//[*]	Program version : 2.0	Copyright U&I inc,co.
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	동작 기준 (캘리브레이션 최대근사값 357도 기준):
-//[*]	  - 교정 상한(ADmax)은 357.0도로 매핑되며, 356.0도 이상(356.x ~ 357+) 도달 시 359.9 -> 0.0도로 처리.
-//[*]	  - 356.0도 미만 구간에서는 335도까지 0으로 잠그는 과도한 상단 래치 없이 실제 각도를 그대로 추종.
-//[*]	  - 0V 풀다운 오픈각(<= 0.3도 진입, > 0.5도 해제)에서 0.0도 유지, 역방향(CCW)으로 350도 이상 트랙에
-//[*]	    진입 시 2샘플(0.12초) 만에 즉시 해제하여 350도까지 0으로 끌리는 현상 제거.
+//[*]	실측 구조 기반 3-상태(OPEN / TOP_PAD / TRACK) 단순 필터 (Ver 7.064):
+//[*]	  - [STATE_OPEN    ->   0.0도] 0V 풀다운 오픈각(<= 0.3도) 및 역방향 357도 접촉저항 상승 구간(353.x~355.x) 차단
+//[*]	                               -> 상단 단자패드(>= 356.0도) 도달 전까지 353.x~355.x 조기 출력 방지
+//[*]	  - [STATE_TOP_PAD -> 359.9도] 356.0도 이상(356.x ~ 357도, 단자패드 정점) 구간은 359.9도로 출력
+//[*]	                               -> 355.6도 이하로 부드럽게 진입(3샘플 0.18초) 시 즉시 STATE_TRACK 복귀 (335도 잠금 없음)
+//[*]	  - [STATE_TRACK   -> 실측각 ] 0.5 ~ 355.6도 구간은 3샘플 원형 평균으로 실시간 추종
+//[*]	                               -> 25도 초과 비정상 급변 스파이크만 1차 억제
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 	#include "main.h"
 	#include "ETC_Define.h"
@@ -20,16 +22,27 @@
 	#define WD_SMOOTH_LEN		3
 	#define WD_LOWER_ENTER_DEG	0.3f		// 하단 0V 오픈각 진입 임계각
 	#define WD_LOWER_EXIT_DEG	0.5f		// 하단 0V 오픈각 해제 임계각
-	#define WD_TOP_WRAP_DEG		356.0f		// 356.x ~ 357도 구간 -> 359.9(0.0도) 처리
-	#define WD_CCW_ENTRY_DEG	350.0f		// 역방향(CCW) 상단 트랙 진입 판별 하한각
+	#define WD_TOP_ENTER_DEG	356.0f		// 상단 단자패드(356.x~357도) 진입 -> 359.9도 출력
+	#define WD_TOP_EXIT_DEG		355.7f		// 상단 단자패드 해제 하한 (0.3도 히스테리시스)
+	#define WD_CCW_TRACK_MIN	345.0f		// 상단 패드에서 역방향 트랙 이탈 허용 하한
+
+	#define WD_STATE_OPEN		0			// 0.0도 (오픈각)
+	#define WD_STATE_TOP_PAD	1			// 359.9도 (356.x ~ 357도 상단 단자패드)
+	#define WD_STATE_TRACK		2			// 0.5 ~ 355.9도 (정상 저항 트랙)
 
 typedef struct {
 	uint8_t		init;
-	uint8_t		in_open;
+	uint8_t		state;
 	uint8_t		buf_pos;
-	uint8_t		ccw_cnt;
-	uint8_t		cw_cnt;
+	uint8_t		exit_cnt;
+	uint8_t		fast_ccw_cnt;
+	uint8_t		steady_cnt;
+	uint8_t		jump_cnt;
 	float		last_raw_deg;
+	float		fast_ccw_first;
+	float		steady_min;
+	float		steady_max;
+	float		jump_ref;
 	float		stable_deg;
 	float		angle_buf[WD_SMOOTH_LEN];
 	int32_t		clean_ad;
@@ -38,8 +51,16 @@ typedef struct {
 	static WD_Filter_t	wd_flt[2] = { {0}, {0} };
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	원형(벡터 sin/cos) 평균 유틸리티 (0/360도 경계 왜곡 방지)
+//[*]	원형 각도 차이 및 원형(벡터 sin/cos) 평균 유틸리티
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
+static float WD_CircDiff(float a, float b)
+{
+	float d = a - b;
+	while(d >  180.0f)	d -= 360.0f;
+	while(d <= -180.0f)	d += 360.0f;
+	return (d < 0.0f) ? -d : d;
+}
+
 static float WD_CircMean(const float *buf, uint8_t len)
 {
 	uint8_t	i;
@@ -55,12 +76,12 @@ static float WD_CircMean(const float *buf, uint8_t len)
 	}
 	deg = atan2(sy, sx) * (180.0 / M_PI);
 	if(deg < 0.0)		deg += 360.0;
-	if(deg >= WD_TOP_WRAP_DEG)	deg = 0.0;
+	if(deg >= 359.95)	deg  = 359.9;
 	return (float)deg;
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	교정 테이블 기반 Raw AD -> Raw 각도 변환 (최대 교정 기준 357.0도 스케일 보정)
+//[*]	교정 테이블 기반 Raw AD -> Raw 각도 변환 (최대 교정 기준 357.0도 스케일 호환)
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 static float WD_RawADToDeg(uint8_t ch, int32_t val)
 {
@@ -77,7 +98,6 @@ static float WD_RawADToDeg(uint8_t ch, int32_t val)
 				deg = CFG.P.CH[ch].ReferValue[i];
 			} else {
 				ref_hi = CFG.P.CH[ch].ReferValue[i];
-				// 교정 테이블이 360.0으로 설정된 경우 357.0 최대근사 기준으로 스케일
 				if((ref_hi >= 359.5f) && (ref_hi <= 360.5f) && (CFG.P.CH[ch].ReferValue[i - 1] < 357.0f)) {
 					ref_hi = 357.0f;
 				}
@@ -95,129 +115,235 @@ static float WD_RawADToDeg(uint8_t ch, int32_t val)
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 //[*]	상태 전환 헬퍼
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-static void WD_SetZero(WD_Filter_t *f, int32_t ad_zero)
+static void WD_ResetSubCounters(WD_Filter_t *f)
+{
+	f->exit_cnt     = 0;
+	f->fast_ccw_cnt = 0;
+	f->steady_cnt   = 0;
+	f->jump_cnt     = 0;
+}
+
+static void WD_EnterOpen(WD_Filter_t *f, int32_t ad_zero)
 {
 	uint8_t i;
-	f->in_open      = 1;
 	f->init         = 1;
+	f->state        = WD_STATE_OPEN;
 	f->buf_pos      = 0;
-	f->ccw_cnt      = 0;
-	f->cw_cnt       = 0;
 	f->last_raw_deg = 0.0f;
 	f->stable_deg   = 0.0f;
+	WD_ResetSubCounters(f);
 	for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = 0.0f;
 	f->clean_ad     = ad_zero;
 }
 
-static void WD_SetAngle(WD_Filter_t *f, float deg, int32_t raw_ad)
+static void WD_EnterTopPad(WD_Filter_t *f, int32_t raw_ad)
 {
 	uint8_t i;
-	if(deg >= WD_TOP_WRAP_DEG)	deg = 0.0f;
-	if(deg <  0.0f)				deg = 0.0f;
-
-	f->in_open      = 0;
 	f->init         = 1;
+	f->state        = WD_STATE_TOP_PAD;
 	f->buf_pos      = 0;
-	f->ccw_cnt      = 0;
-	f->cw_cnt       = 0;
+	f->last_raw_deg = 356.5f;
+	f->stable_deg   = 359.9f;
+	WD_ResetSubCounters(f);
+	for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = 359.9f;
+	f->clean_ad     = raw_ad;
+}
+
+static void WD_EnterTrack(WD_Filter_t *f, float deg, int32_t raw_ad)
+{
+	uint8_t i;
+	if(deg < 0.0f)					deg = 0.0f;
+	if(deg >= WD_TOP_ENTER_DEG)		deg = 359.9f;
+
+	f->init         = 1;
+	f->state        = WD_STATE_TRACK;
+	f->buf_pos      = 0;
 	f->last_raw_deg = deg;
 	f->stable_deg   = deg;
+	WD_ResetSubCounters(f);
 	for(i = 0; i < WD_SMOOTH_LEN; i++)	f->angle_buf[i] = deg;
 	f->clean_ad     = raw_ad;
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
-//[*]	오픈각 / 356도 이상(359.9->0.0) 처리 필터 (Ver 7.063)
+//[*]	3-상태 오픈각 / 상단 단자패드(359.9도) / 정상 트랙 필터 (Ver 7.064)
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
 static void WD_FilterStep(uint8_t ch, uint8_t idx, int32_t raw_ad)
 {
 	WD_Filter_t	*f = &wd_flt[idx];
 	int32_t		ad_zero = (int32_t)CFG.P.CH[ch].ADvalue[0];
-	float		raw_deg, diff;
-	uint8_t		i;
+	float		raw_deg, delta, abs_d, jump, nmin, nmax;
 
 	if(ad_zero < 0)		ad_zero = 0;
 
 	if(raw_ad >= 32750) {
-		WD_SetZero(f, ad_zero);
+		WD_EnterOpen(f, ad_zero);
 		return;
 	}
 
 	raw_deg = WD_RawADToDeg(ch, raw_ad);
 
-	// 1) 356.0도 이상(356.x ~ 357도): 359.9 -> 0.0도로 처리
-	if(raw_deg >= WD_TOP_WRAP_DEG) {
-		WD_SetZero(f, ad_zero);
+	// 공통 규칙 1: 하단 0V 오픈각 도달 (<= 0.3도) -> 즉시 STATE_OPEN (0.0도)
+	if((raw_deg <= WD_LOWER_ENTER_DEG) || ((f->state == WD_STATE_OPEN) && (raw_deg <= WD_LOWER_EXIT_DEG))) {
+		WD_EnterOpen(f, ad_zero);
 		return;
 	}
 
-	// 2) 0V 풀다운 오픈각(<= 0.3도 진입, > 0.5도 해제)
-	if((raw_deg <= WD_LOWER_ENTER_DEG) || (f->in_open && (raw_deg <= WD_LOWER_EXIT_DEG))) {
-		WD_SetZero(f, ad_zero);
+	// 공통 규칙 2: 상단 단자패드 정점 도달 (>= 356.0도, 또는 TOP_PAD에서 >= 355.7도) -> 즉시 STATE_TOP_PAD (359.9도)
+	if((raw_deg >= WD_TOP_ENTER_DEG) || ((f->state == WD_STATE_TOP_PAD) && (raw_deg >= WD_TOP_EXIT_DEG))) {
+		WD_EnterTopPad(f, raw_ad);
 		return;
 	}
 
+	// 부팅 첫 유효 샘플
 	if(!f->init) {
-		WD_SetAngle(f, raw_deg, raw_ad);
+		WD_EnterTrack(f, raw_deg, raw_ad);
 		return;
 	}
 
-	// 3) 현재 0.0도(오픈각/상단랩) 상태일 때:
-	//    - 역방향(CCW)으로 350.0도 이상 트랙에 진입하면 2샘플(0.12초) 만에 즉시 실제 각도로 복귀
-	//    - 정방향(CW)으로 0.5~20도 트랙에 진입하면 2샘플(0.12초) 만에 즉시 실제 각도로 복귀
-	if(f->in_open) {
-		if(raw_deg >= WD_CCW_ENTRY_DEG) {
-			diff = raw_deg - f->last_raw_deg;
-			if(diff < 0.0f)	diff = -diff;
-			if((f->ccw_cnt > 0) && (diff <= 6.0f)) {
-				f->ccw_cnt++;
-			} else {
-				f->ccw_cnt = 1;
-			}
-			f->last_raw_deg = raw_deg;
-			f->cw_cnt       = 0;
-
-			if(f->ccw_cnt >= 2) {
-				WD_SetAngle(f, raw_deg, raw_ad);
-			} else {
-				f->clean_ad = ad_zero;
-			}
-			return;
-		} else {
-			f->ccw_cnt = 0;
-		}
-
+	// -------------------------------------------------------------------------
+	// [상태 1] STATE_OPEN (0.0도):
+	//   - 역방향 357도 접촉저항 상승 구간(353.x ~ 355.x)은 단자패드(>=356.0도)에
+	//     아직 도달하지 않았으므로 조기 해제하지 않고 0.0도 유지!
+	// -------------------------------------------------------------------------
+	if(f->state == WD_STATE_OPEN) {
+		// (A) 정방향(CW) 0.5 ~ 20.0도 이탈 (2샘플 0.12초 비하강 확인)
 		if((raw_deg > WD_LOWER_EXIT_DEG) && (raw_deg <= 20.0f)) {
-			diff = raw_deg - f->last_raw_deg;
-			if(diff < 0.0f)	diff = -diff;
-			if((f->cw_cnt > 0) && (diff <= 5.0f)) {
-				f->cw_cnt++;
+			delta = raw_deg - f->last_raw_deg;
+			if((f->exit_cnt > 0) && (delta >= -0.3f) && (delta <= 5.0f)) {
+				f->exit_cnt++;
 			} else {
-				f->cw_cnt = 1;
+				f->exit_cnt = 1;
 			}
 			f->last_raw_deg = raw_deg;
+			f->fast_ccw_cnt = 0;
+			f->steady_cnt   = 0;
 
-			if(f->cw_cnt >= 2) {
-				WD_SetAngle(f, raw_deg, raw_ad);
+			if(f->exit_cnt >= 2) {
+				WD_EnterTrack(f, raw_deg, raw_ad);
 			} else {
 				f->clean_ad = ad_zero;
 			}
 			return;
 		} else {
-			f->cw_cnt       = 0;
-			f->last_raw_deg = raw_deg;
-			f->clean_ad     = ad_zero;
-			return;
+			f->exit_cnt = 0;
 		}
+
+		// (B) 고속 역방향(CCW)으로 356도 패드를 완전히 건너뛴 경우 예외 처리:
+		//     280~355.6도에서 4연속 단조 감소(-) & 누적 4.0도 이상 하강 시에만 해제
+		//     (357도 접촉저항은 상승 또는 흔들림이므로 절대 걸리지 않음)
+		if((raw_deg >= 280.0f) && (raw_deg < WD_TOP_EXIT_DEG)) {
+			delta = raw_deg - f->last_raw_deg;
+			if((f->fast_ccw_cnt > 0) && (delta <= -0.5f) && (delta >= -20.0f)) {
+				f->fast_ccw_cnt++;
+			} else {
+				f->fast_ccw_cnt   = 1;
+				f->fast_ccw_first = raw_deg;
+			}
+			if((f->fast_ccw_cnt >= 4) && ((f->fast_ccw_first - raw_deg) >= 4.0f)) {
+				WD_EnterTrack(f, raw_deg, raw_ad);
+				return;
+			}
+		} else {
+			f->fast_ccw_cnt = 0;
+		}
+
+		// (C) 고속 회전 후 중간 대역(20~345도) 완전 정지 복구 안전장치 (1.5초간 폭 <= 0.5도)
+		if((raw_deg > 20.0f) && (raw_deg <= 345.0f)) {
+			if(f->steady_cnt == 0) {
+				f->steady_cnt = 1;
+				f->steady_min = raw_deg;
+				f->steady_max = raw_deg;
+			} else {
+				nmin = (raw_deg < f->steady_min) ? raw_deg : f->steady_min;
+				nmax = (raw_deg > f->steady_max) ? raw_deg : f->steady_max;
+				if((nmax - nmin) <= 0.5f) {
+					if(f->steady_cnt < 250)		f->steady_cnt++;
+					f->steady_min = nmin;
+					f->steady_max = nmax;
+				} else {
+					f->steady_cnt = 1;
+					f->steady_min = raw_deg;
+					f->steady_max = raw_deg;
+				}
+			}
+			if(f->steady_cnt >= 25) {
+				WD_EnterTrack(f, raw_deg, raw_ad);
+				return;
+			}
+		} else {
+			f->steady_cnt = 0;
+		}
+
+		f->last_raw_deg = raw_deg;
+		f->clean_ad     = ad_zero;
+		return;
 	}
 
-	// 4) 정상 추적 구간 (0.5 ~ 355.9도): 실제 각도 변화 그대로 추종 (357->335 0점 잠금 없음)
-	f->last_raw_deg = raw_deg;
-	f->angle_buf[f->buf_pos++] = raw_deg;
-	if(f->buf_pos >= WD_SMOOTH_LEN)	f->buf_pos = 0;
-	f->stable_deg = WD_CircMean(f->angle_buf, WD_SMOOTH_LEN);
-	f->clean_ad   = raw_ad;
-	(void)i;
+	// -------------------------------------------------------------------------
+	// [상태 2] STATE_TOP_PAD (359.9도):
+	//   - 356.5~355.5도 상단 패드를 지나 355.7도 미만 저항 트랙(345~355.6도)으로
+	//     부드럽게 내려오면 3샘플(0.18초) 만에 즉시 실측 각도(355.x -> 355.0) 복귀!
+	//   - 정방향으로 오픈각(0V)에 떨어질 때의 급하강(|delta| > 2.5도)은 차단하여
+	//     359.9도 -> 0.0도로 깔끔하게 전환!
+	// -------------------------------------------------------------------------
+	if(f->state == WD_STATE_TOP_PAD) {
+		if((raw_deg >= WD_CCW_TRACK_MIN) && (raw_deg < WD_TOP_EXIT_DEG)) {
+			delta = raw_deg - f->last_raw_deg;
+			abs_d = (delta < 0.0f) ? -delta : delta;
+			if((f->exit_cnt > 0) && (abs_d <= 2.5f)) {
+				f->exit_cnt++;
+			} else if(abs_d <= 3.5f) {
+				f->exit_cnt = 1;
+			} else {
+				f->exit_cnt = 0;
+			}
+			f->last_raw_deg = raw_deg;
+
+			if(f->exit_cnt >= 3) {
+				WD_EnterTrack(f, raw_deg, raw_ad);
+			}
+			return;
+		}
+
+		// 정방향으로 345도 미만 급하강(오픈각 방전) -> 바로 0.0도 전환 준비 (스파이크 출력 차단)
+		if(raw_deg < 300.0f) {
+			WD_EnterOpen(f, ad_zero);
+			return;
+		}
+
+		f->exit_cnt     = 0;
+		f->last_raw_deg = raw_deg;
+		return;
+	}
+
+	// -------------------------------------------------------------------------
+	// [상태 3] STATE_TRACK (0.5 ~ 355.9도):
+	//   - 정상 저항 트랙 실시간 추종 (335도 0점 잠금 없음)
+	//   - 25도 초과 비정상 급변(오픈각 방전 스파이크 등)만 3샘플 검증으로 차단
+	// -------------------------------------------------------------------------
+	jump = WD_CircDiff(raw_deg, f->last_raw_deg);
+	if(jump <= 25.0f) {
+		f->jump_cnt     = 0;
+		f->last_raw_deg = raw_deg;
+		f->angle_buf[f->buf_pos++] = raw_deg;
+		if(f->buf_pos >= WD_SMOOTH_LEN)	f->buf_pos = 0;
+		f->stable_deg   = WD_CircMean(f->angle_buf, WD_SMOOTH_LEN);
+		f->clean_ad     = raw_ad;
+		return;
+	}
+
+	// 25도 초과 급변 시 3샘플 연속 일관성(<= 5도) 확인 후에만 반영
+	if((f->jump_cnt > 0) && (WD_CircDiff(raw_deg, f->jump_ref) <= 5.0f)) {
+		f->jump_cnt++;
+		f->jump_ref = raw_deg;
+		if(f->jump_cnt >= 3) {
+			WD_EnterTrack(f, raw_deg, raw_ad);
+		}
+	} else {
+		f->jump_cnt = 1;
+		f->jump_ref = raw_deg;
+	}
 }
 
 //[*]-------------------------------------------------------------------------------------------------------------------------------------------------------[*]
@@ -375,7 +501,7 @@ void Read_MCP3426_WDD(void)
 	}
 
 	if(SET_PIN != _ON)	{
-		// 일반 운용 모드: 357도 최대근사 기준 356.0도 이상 -> 0.0 처리 필터 적용
+		// 일반 운용 모드: 3-상태 오픈각 / 상단 단자패드(359.9도) / 정상 트랙 필터 적용
 		WD_FilterStep(ch, idx, (int32_t)GetVal);
 		Measure[ch].NowAD_Val = wd_flt[idx].clean_ad;
 	} else	{
@@ -419,8 +545,8 @@ float WD_Calculate(uint8_t CH, int16_t val)
 		if(ReturnVal <    0.0f)	ReturnVal += 360.0f;
 	}
 
-	if(ReturnVal <=   0.0f)	ReturnVal = 0.0f;
-	if(ReturnVal >= 359.9f)	ReturnVal = 0.0f;	// 풍향자료가 359.9 보다 크거나 같으면 0.0으로 한다.
+	if(ReturnVal <=   0.0f)	ReturnVal =   0.0f;
+	if(ReturnVal >= 359.95f)	ReturnVal = 359.9f;	// 359.9도 정상 출력 보존
 
 	return	ReturnVal;
 }
