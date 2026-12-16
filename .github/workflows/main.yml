@@ -1,4 +1,4 @@
-name: Build SCM-WIND Firmware (Ver 7.061)
+name: Build SCM-WIND Firmware (Ver 7.062)
 
 on:
   push:
@@ -25,7 +25,7 @@ jobs:
       - name: Upload Firmware Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SCM-WIND_Ver7.061_Firmware
+          name: SCM-WIND_Ver7.062_Firmware
           path: |
-            build/SCM-WIND_Ver7.061.hex
-            build/SCM-WIND_Ver7.061.bin
+            build/SCM-WIND_Ver7.062.hex
+            build/SCM-WIND_Ver7.062.bin
