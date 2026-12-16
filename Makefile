@@ -1,4 +1,4 @@
-TARGET = SCM-WIND_Ver7.055
+TARGET = SCM-WIND_Ver7.056
 
 CC = arm-none-eabi-gcc
 OBJCOPY = arm-none-eabi-objcopy
@@ -35,7 +35,7 @@ C_INCLUDES = \
 
 MCU = -mcpu=cortex-m3 -mthumb
 
-CFLAGS = $(MCU) $(C_DEFS) $(C_INCLUDES) -Os -Wall -fdata-sections -ffunction-sections -std=gnu99
+CFLAGS = $(MCU) $(C_DEFS) $(C_INCLUDES) -O0 -Wall -fdata-sections -ffunction-sections -std=gnu99
 ASFLAGS = $(MCU) -x assembler-with-cpp
 LDFLAGS = $(MCU) -specs=nano.specs -specs=nosys.specs -Tstm32f10x_md.ld -Wl,-Map=$(BUILD_DIR)/$(TARGET).map,--cref -Wl,--gc-sections -lm
 

@@ -12,7 +12,7 @@ static void SetSysClockTo72(void)
   do {
     HSEStatus = RCC->CR & RCC_CR_HSERDY;
     StartUpCounter++;
-  } while((HSEStatus == 0) && (StartUpCounter != HSE_STARTUP_TIMEOUT));
+  } while((HSEStatus == 0) && (StartUpCounter != 0x5000UL));
 
   if ((RCC->CR & RCC_CR_HSERDY) != RESET) {
     HSEStatus = (uint32_t)0x01;
@@ -70,8 +70,14 @@ void SystemInit(void)
 {
   /* Reset the RCC clock configuration to the default reset state */
   RCC->CR |= (uint32_t)0x00000001;
+  while ((RCC->CR & RCC_CR_HSIRDY) == 0) {}
+
   RCC->CFGR &= (uint32_t)0xF8FF0000;
+  while ((RCC->CFGR & RCC_CFGR_SWS) != 0x00) {}
+
   RCC->CR &= (uint32_t)0xFEF6FFFF;
+  while ((RCC->CR & RCC_CR_PLLRDY) != 0) {}
+
   RCC->CR &= (uint32_t)0xFFFBFFFF;
   RCC->CFGR &= (uint32_t)0xFF80FFFF;
   RCC->CIR = 0x009F0000;

@@ -97,11 +97,10 @@ void TIM2_IRQHandler(void)
 
 void Delay_us(u32 nCount)
 {
-	int	i, tmp = 0;
+	volatile int	i, tmp = 0;
 	for(; nCount != 0; nCount--)	{
 		for(i=0;i<11;i++)	tmp += i;
 	}
-	(void)tmp;
 }
 
 void Delay_ms(u32 nCount)
@@ -278,6 +277,7 @@ void SendMaster(uint8_t Cmd, uint8_t CH)
 
 void FactorySet(uint8_t CH, int8_t Mode)
 {
+	if(CH >= 4)	return;
 	if(Mode == ON)	CFG.P.ClientID	= 250;
 
 	CFG.P.CH[CH].ADvalue   [0]	=      0;
@@ -325,7 +325,7 @@ int main(void)
 
 	ConfigRead();
 	if(CFG.P.ChkFLASH != 250)	{
-		for(CH=0; CH<SensorMAX; CH++)	FactorySet(CH, ON);
+		for(CH=0; CH<4; CH++)	FactorySet(CH, ON);
 	}
 
 	Com1_Init(115200, UART_DataBit_08, UART_PariBit_NO, UART_StopBit_01);

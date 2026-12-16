@@ -8,7 +8,7 @@
 //[*]---------------------------------------------------------------------------[*]
 #define SETUP_PROGRAM_VERSION       5.364f
 #define TMR_VERSION                 0.298f
-#define WIN_VERSION                 7.055f
+#define WIN_VERSION                 7.056f
 #define DWI_VERSION                 3.230f
 #define ANL_VERSION                 0.302f
 #define TMP_VERSION                 0.302f
@@ -207,7 +207,9 @@
 #define Digital_Output              4
 
 //[*]---------------------------------------------------------------------------[*]
-//[*] Communication Protocol Structures (1-Byte Packed)
+//[*] Communication Protocol Structures (1-Byte Packed — Exact Original Layout)
+//[*] ClientCmdProtocol_t : 53 Bytes (0x35)
+//[*] ClientAckProtocol_t : 46 Bytes (0x2E)
 //[*]---------------------------------------------------------------------------[*]
 #pragma pack(push, 1)
 
@@ -222,10 +224,10 @@ typedef struct {
     uint8_t     ModuleType;
     uint8_t     SensorCode;
     uint8_t     SensorModel;
-    uint8_t     ProtocolPOS;
+    uint16_t    ProtocolPOS;
     uint8_t     SIO_Device;
     uint8_t     ReferPos;
-    float       MaxVolt;
+    uint16_t    MaxVolt;
     int32_t     NowAD;
     int32_t     SetAD;
     float       ReferValue;
@@ -253,7 +255,7 @@ typedef struct {
     uint8_t     SensorStatus;
     uint8_t     SensorCode;
     uint8_t     SensorModel;
-    uint8_t     ProtocolPOS;
+    int32_t     ProtocolPOS;
     int32_t     NowAD;
     int32_t     SetAD;
     uint8_t     ReferPos;
@@ -271,29 +273,33 @@ typedef union {
 
 #pragma pack(pop)
 
+// Compile-time size verification against original Keil project.axf / main.crf
+typedef char _assert_cmd_size[(sizeof(ClientCmdProtocol_u) == 53) ? 1 : -1];
+typedef char _assert_ack_size[(sizeof(ClientAckProtocol_u) == 46) ? 1 : -1];
+
 //[*]---------------------------------------------------------------------------[*]
-//[*] Common Runtime Variables Structure
+//[*] Common Runtime Variables Structure (Exact Original Types)
 //[*]---------------------------------------------------------------------------[*]
 typedef struct {
-    uint8_t     StartFlag;
-    uint16_t    mSecCounter;
-    uint16_t    mSec500;
-    uint8_t     mSec;
-    uint8_t     OldmSec;
-    uint8_t     Sec;
-    uint8_t     OldSec;
-    uint8_t     RxSec;
-    uint8_t     RxMin;
-    uint8_t     RxOldMin;
-    uint8_t     MasterRxSTA;
-    uint8_t     MasterRxCNT;
-    uint16_t    Led1_Del;
-    uint16_t    Led2_Del;
-    uint16_t    TxLedDel;
-    uint16_t    CFG_SetDel;
-    uint16_t    SampleTime;
-    uint8_t     SampleChannel;
-    uint8_t     ProtocolFormat;
+    volatile uint16_t   StartFlag;
+    volatile uint16_t   mSecCounter;
+    volatile uint16_t   mSec500;
+    volatile uint8_t    mSec;
+    volatile uint8_t    OldmSec;
+    volatile uint8_t    Sec;
+    volatile uint8_t    OldSec;
+    volatile uint8_t    RxSec;
+    volatile uint8_t    RxMin;
+    volatile uint8_t    RxOldMin;
+    volatile uint8_t    MasterRxSTA;
+    volatile uint8_t    MasterRxCNT;
+    volatile int16_t    Led1_Del;
+    volatile int16_t    Led2_Del;
+    volatile int16_t    TxLedDel;
+    volatile int16_t    CFG_SetDel;
+    volatile uint16_t   SampleTime;
+    volatile uint8_t    SampleChannel;
+    volatile uint8_t    ProtocolFormat;
 } CommonVal_t;
 
 extern ClientAckProtocol_u  TxProtocol;

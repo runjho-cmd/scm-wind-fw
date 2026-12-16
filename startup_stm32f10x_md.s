@@ -18,7 +18,7 @@
   .weak Reset_Handler
   .type Reset_Handler, %function
 Reset_Handler:
-  bl SystemInit
+  ldr sp, =_estack
   movs r1, #0
   b LoopCopyDataInit
 
@@ -46,9 +46,8 @@ LoopFillZerobss:
   cmp r2, r3
   bcc FillZerobss
 
-  bl __libc_init_array
   bl main
-  bx lr
+  b .
 .size Reset_Handler, .-Reset_Handler
 
   .section .text.Default_Handler,"ax",%progbits

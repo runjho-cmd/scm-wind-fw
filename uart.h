@@ -28,8 +28,8 @@
 	typedef struct  {
 		unsigned short	int    RXBuffer[COM1_RX_BUF_SIZE];
 		unsigned short	int    TXBuffer[COM1_TX_BUF_SIZE];
-		unsigned short	int    RxSp, RxEp;
-		unsigned short	int    TxSp, TxEp;
+		volatile unsigned short	int    RxSp, RxEp;
+		volatile unsigned short	int    TxSp, TxEp;
 		unsigned short	int    TxFlag      :   8;
 		unsigned short	int    CheckAdd    :   8;
 	}   COM1_Q_t;
@@ -48,8 +48,8 @@
 	typedef struct  {
 		unsigned short	int    RXBuffer[COM2_RX_BUF_SIZE];
 		unsigned short	int    TXBuffer[COM2_TX_BUF_SIZE];
-		unsigned short	int    RxSp, RxEp;
-		unsigned short	int    TxSp, TxEp;
+		volatile unsigned short	int    RxSp, RxEp;
+		volatile unsigned short	int    TxSp, TxEp;
 		unsigned short	int    TxFlag      :   8;
 		unsigned short	int    CheckAdd    :   8;
 	}   COM2_Q_t;
@@ -68,8 +68,8 @@
 	typedef struct  {
 		unsigned short	int    RXBuffer[COM3_RX_BUF_SIZE];
 		unsigned short	int    TXBuffer[COM3_TX_BUF_SIZE];
-		unsigned short	int    RxSp, RxEp;
-		unsigned short	int    TxSp, TxEp;
+		volatile unsigned short	int    RxSp, RxEp;
+		volatile unsigned short	int    TxSp, TxEp;
 		unsigned short	int    TxFlag      :   8;
 		unsigned short	int    CheckAdd    :   8;
 	}   COM3_Q_t;
