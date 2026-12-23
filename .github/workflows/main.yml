@@ -1,4 +1,4 @@
-name: Build SCM-WIND Firmware (Ver 7.064)
+name: Build SCM-WIND Firmware (Ver 7.065 VelInterp Test)
 
 on:
   push:
@@ -25,7 +25,7 @@ jobs:
       - name: Upload Firmware Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SCM-WIND_Ver7.064_Firmware
+          name: SCM-WIND_Ver7.065_VelInterp_Test
           path: |
-            build/SCM-WIND_Ver7.064.hex
-            build/SCM-WIND_Ver7.064.bin
+            build/SCM-WIND_Ver7.065.hex
+            build/SCM-WIND_Ver7.065.bin
